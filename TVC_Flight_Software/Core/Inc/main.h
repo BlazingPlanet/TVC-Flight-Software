@@ -59,10 +59,20 @@ void Error_Handler(void);
 /* USER CODE END EFP */
 
 /* Private defines -----------------------------------------------------------*/
+#define PYRO1_SENSE_Pin GPIO_PIN_1
+#define PYRO1_SENSE_GPIO_Port GPIOA
+#define PYRO1_FIRE_Pin GPIO_PIN_0
+#define PYRO1_FIRE_GPIO_Port GPIOB
+#define PYRO2_SENSE_Pin GPIO_PIN_1
+#define PYRO2_SENSE_GPIO_Port GPIOB
 #define FLASH_CS_Pin GPIO_PIN_10
 #define FLASH_CS_GPIO_Port GPIOB
 #define IMU_CS_Pin GPIO_PIN_12
 #define IMU_CS_GPIO_Port GPIOB
+#define PYRO2_FIRE_Pin GPIO_PIN_13
+#define PYRO2_FIRE_GPIO_Port GPIOB
+#define STATUS_LED_Pin GPIO_PIN_14
+#define STATUS_LED_GPIO_Port GPIOB
 #define BMP_CS_Pin GPIO_PIN_6
 #define BMP_CS_GPIO_Port GPIOB
 

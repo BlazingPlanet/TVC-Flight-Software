@@ -84,6 +84,9 @@ void NMI_Handler(void)
 void HardFault_Handler(void)
 {
   /* USER CODE BEGIN HardFault_IRQn 0 */
+  // Crash safety: force both pyro FIRE pins low before hanging. Direct
+  // register write -- no HAL calls are safe inside a fault.
+  GPIOB->BSRR = ((uint32_t)(PYRO1_FIRE_Pin | PYRO2_FIRE_Pin)) << 16;
 
   /* USER CODE END HardFault_IRQn 0 */
   while (1)

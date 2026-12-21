@@ -68,12 +68,13 @@ typedef struct __attribute__((packed)) {
   uint8_t  flags;                 // 1
 } LogRecord;
 
+// One pyro channel's life: IDLE -> FIRING (0.5 s) -> DONE. There is no path
+// from DONE back to IDLE, so each channel can fire at most once per boot.
 typedef enum {
-  EJECT_IDLE = 0,   // waiting for a trigger
-  EJECT_KNOCK,      // horn at knock position
-  EJECT_RETURN,     // horn back at armed
-  EJECT_DONE,       // fired, will not fire again
-} EjectState;
+  PYRO_IDLE = 0,    // waiting for its trigger, FIRE pin low
+  PYRO_FIRING,      // FIRE pin high, current through the igniter
+  PYRO_DONE,        // fired, FIRE pin low, latched forever
+} PyroState;
 
 /* USER CODE END PTD */
 
@@ -100,11 +101,18 @@ typedef enum {
 #define ARM_ACCEL_BAND   0.30f  // g, deviation from 1.0g must be below to enter armed state
 #define ARM_HOLD_PASSES  2000   // 10s hold time
 
-// ---- Recovery ejection (TIM3_CH3, PB0) ----
-#define EJECT_ARMED_US       2000   // latch engaged, horn clear
-#define EJECT_KNOCK_US        600   // tuned against the latch
-#define EJECT_DWELL_PASSES    100   // 500 ms at 200 Hz
-#define EJECT_BACKUP_PASSES  1300   // 6.5 s after BOOST -- set from OpenRocket
+// ---- Recovery ejection: pyro channels ----
+// PYRO1 (PB0, sense PA1) = first charge, fired at apogee or by the backup timer
+// PYRO2 (PB13, sense PB1) = redundant charge, fired PYRO2_DELAY_PASSES after PYRO1
+#define PYRO_FIRE_PASSES     100    // 500 ms at 200 Hz -- igniter on-time
+#define PYRO2_DELAY_PASSES   200    // 1.0 s from PYRO1 firing to PYRO2 firing
+#define EJECT_BACKUP_PASSES  1300   // 6.5 s after BOOST -- set from OpenRocket (recheck for V2 mass)
+#define PYRO_MIN_ALT_M       10.0f  // baro must have seen this much climb before either charge may fire
+// Continuity sense: 10k/3.3k divider on each MOSFET drain. With the pyro battery
+// and ARM jumper connected, an intact igniter pulls the drain up to battery
+// voltage (2S 8.4 V -> ~2.1 V at the pin). No igniter -> ~0 V.
+#define PYRO_CONT_THRESH     1241   // ADC counts = 1.0 V (4095 = 3.3 V)
+#define PYRO_SENSE_PASSES    20     // read continuity every 100 ms
 
 // Kalman filter parameters
 #define KF_ACCEL_NOISE 0.15f // m/s^2, accelerometer noise std dev
@@ -118,8 +126,8 @@ typedef enum {
 #define LOG_FLAG_PULSE_Z   0x08   // pulse_z hit µs bound -- should never fire
 #define LOG_FLAG_NO_TRUST  0x10   // accel trust was zero
 #define LOG_FLAG_OVERRUN   0x20   // loop didn't finish before next tick
-#define LOG_FLAG_EJECT     0x40   // ejection sequence active this tick
-#define LOG_FLAG_EJECT_BAK 0x80   // fired by backup timer, not apogee detection
+#define LOG_FLAG_EJECT     0x40   // a pyro channel is firing this tick
+#define LOG_FLAG_EJECT_BAK 0x80   // deployment started by backup timer, not apogee
 
 // ---- Servo calibration (measured 2026-07-31, 6.75" lever arm) ----
 // Channel map:
@@ -148,10 +156,12 @@ typedef enum {
 #define SLEW_TEST 0   // 1 = bench slew measurement, never fly with this set
 #define DRIFT_TEST 0  // 1 = disable accel correction to measure gyro drift
 #define SIM_MODE 0   // 1 = synthetic flight profile, 0 = real sensors
-#define EJECTION_BENCH_TEST 0 // 1 = bench test of ejection sequence, 0 = normal flight
+#define PYRO_BENCH_TEST 0 // 1 = fire PYRO1, then PYRO2 1 s later, on the bench (stand-ins or bare igniters ONLY), 0 = normal flight
 
-// Ejection Testing
-#define EJECT_DWELL_MS       500   // time at knock before returning
+// Pyro bench test timing
+#define PYRO_BENCH_COUNTDOWN_MS  10000  // hands-clear countdown before PYRO1
+#define PYRO_BENCH_GAP_MS          500  // pause between PYRO1 ending and PYRO2 starting (PYRO2 fires 1 s after PYRO1, as in flight)
+#define PYRO_FIRE_MS               500  // on-time per channel (matches PYRO_FIRE_PASSES)
 
 // SPI Timeouts
 #define SPI_TIMEOUT_MS  10 // ms
@@ -259,6 +269,11 @@ uint32_t Flash_FindWriteAddr(void);
 
 // Control Functions
 static uint16_t gimbal_to_pulse(float cmd_deg, float sign, uint16_t trim, float us_per_deg, uint16_t min_us, uint16_t max_us);
+
+// Pyro Functions
+static uint16_t Pyro_ReadSense(uint32_t channel);
+static void Pyro_AllOff(void);
+static void StatusLED_Update(uint32_t pass, uint8_t cont1, uint8_t cont2, uint8_t any_fired);
                                 
 /* USER CODE END PFP */
 
@@ -303,13 +318,31 @@ int main(void)
   MX_ADC1_Init();
   /* USER CODE BEGIN 2 */
 
-#if EJECTION_BENCH_TEST
-  __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_3, EJECT_ARMED_US);
-  HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_3);
-  HAL_Delay(10000);
-  __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_3, EJECT_KNOCK_US);
-  HAL_Delay(EJECT_DWELL_MS);
-  __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_3, EJECT_ARMED_US);
+  // Belt and braces: CubeMX already drives these low, but the pyro gates must
+  // never be left to chance.
+  Pyro_AllOff();
+
+#if PYRO_BENCH_TEST
+  // Bench test of both pyro channels. Use a bulb or LED+resistor in place of
+  // the igniters -- NEVER a live charge. Needs the pyro battery on J5 and ARM
+  // closed. Runs once; reset to repeat.
+  printf("\r\n*** PYRO BENCH TEST -- stand-in loads only ***\r\n");
+  printf("Continuity: PYRO1 %u counts, PYRO2 %u counts (OK above %u)\r\n",
+         Pyro_ReadSense(ADC_CHANNEL_1), Pyro_ReadSense(ADC_CHANNEL_9), PYRO_CONT_THRESH);
+  printf("Firing PYRO1 in %u s...\r\n", PYRO_BENCH_COUNTDOWN_MS / 1000);
+  HAL_Delay(PYRO_BENCH_COUNTDOWN_MS);
+
+  HAL_GPIO_WritePin(PYRO1_FIRE_GPIO_Port, PYRO1_FIRE_Pin, GPIO_PIN_SET);
+  HAL_Delay(PYRO_FIRE_MS);
+  HAL_GPIO_WritePin(PYRO1_FIRE_GPIO_Port, PYRO1_FIRE_Pin, GPIO_PIN_RESET);
+  printf("PYRO1 fired. Firing PYRO2 in %u ms...\r\n", PYRO_BENCH_GAP_MS);
+  HAL_Delay(PYRO_BENCH_GAP_MS);
+
+  HAL_GPIO_WritePin(PYRO2_FIRE_GPIO_Port, PYRO2_FIRE_Pin, GPIO_PIN_SET);
+  HAL_Delay(PYRO_FIRE_MS);
+  HAL_GPIO_WritePin(PYRO2_FIRE_GPIO_Port, PYRO2_FIRE_Pin, GPIO_PIN_RESET);
+  printf("PYRO2 fired. Bench test done. Reset to repeat.\r\n");
+  Pyro_AllOff();
   while (1) { }
 #endif
 
@@ -330,13 +363,23 @@ int main(void)
   printf("ISM330DHCX IMU WHO_AM_I: 0x%02X (expected: 0x6B)\r\n", who_am_i);
 
   uint8_t BMP280_ID = BMP280_ReadRegister(0xD0); // Read the chip ID register
-  printf("BMP280 Chip ID: 0x%02X (expected: 0x58)\r\n", BMP280_ID); // Print the chip ID to UART
+  printf("BME280 Chip ID: 0x%02X (expected: 0x60)\r\n", BMP280_ID); // V2 board uses a BME280; same pressure/temp registers as the BMP280
 
   // --- W25Q128 flash bring-up test ---
   uint8_t jedec[3];
   Flash_ReadJEDEC(jedec);
   printf("W25Q128 JEDEC: %02X %02X %02X (expected EF 40 18)\r\n",
          jedec[0], jedec[1], jedec[2]);
+
+  // --- Pyro continuity at boot ---
+  // Only readable with the pyro battery on J5 and the ARM jumper closed, so
+  // OPEN here is normal on the bench. Warning only -- never blocks arming.
+  {
+    uint16_t s1 = Pyro_ReadSense(ADC_CHANNEL_1);
+    uint16_t s2 = Pyro_ReadSense(ADC_CHANNEL_9);
+    printf("PYRO1 continuity: %s (%u counts)\r\n", s1 > PYRO_CONT_THRESH ? "OK" : "OPEN", s1);
+    printf("PYRO2 continuity: %s (%u counts)\r\n", s2 > PYRO_CONT_THRESH ? "OK" : "OPEN", s2);
+  }
 
 
   // Ground utility menu. Times out into flight mode after 3 s.
@@ -448,12 +491,6 @@ int main(void)
   }
 #endif
 
-  // Ejection servo: compare register set BEFORE the channel is enabled, so
-  // the first pulse out of PB0 is the armed position. A window at 1500 would
-  // be a deploy event on the pad.
-  __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_3, EJECT_ARMED_US);
-  HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_3);
-
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -519,11 +556,16 @@ int main(void)
   uint32_t log_stop_count = 0;   // passes since entering DESCENT
   for (int i = 0; i < 256; i++) log_buf[i] = 0xFF;
 
-  // --- Ejection state ---
-  EjectState eject_state = EJECT_IDLE;
-  uint32_t eject_timer = 0;        // passes in the current sequence step
-  uint32_t boost_passes = 0;       // passes since BOOST entry, for the backup
-  uint8_t  eject_by_backup = 0;    // which trigger fired
+  // --- Ejection state (pyro) ---
+  PyroState pyro1_state = PYRO_IDLE;   // primary, apogee
+  PyroState pyro2_state = PYRO_IDLE;   // backup, timer
+  uint32_t pyro1_timer = 0;            // passes spent FIRING
+  uint32_t pyro2_timer = 0;
+  uint32_t boost_passes = 0;           // passes since BOOST entry, for the backup
+  float    max_alt = 0.0f;             // highest baro altitude seen since BOOST (m)
+  uint8_t  cont1 = 0, cont2 = 0;       // latest continuity readings (1 = igniter present)
+  uint32_t since_pyro1 = 0;            // passes since PYRO1 fired, for PYRO2's delay
+  uint8_t  deploy_by_backup = 0;       // 1 = backup timer started the deployment
 
   // --- PAD wiggle indicator ---
   uint8_t  wiggle_step = 0;        // 0 = not started
@@ -560,6 +602,11 @@ int main(void)
         BMP280CompensateTemp(rt);
         float press = BMP280CompensatePress(rp);
         altitude = pressure_to_altitude(press, p0);
+
+        // Track the highest raw baro altitude since launch, for the pyro
+        // altitude gate. Uses the raw baro (not the Kalman estimate) so it
+        // stays independent of the accelerometer that detects launch.
+        if (boost_passes > 0 && altitude > max_alt) max_alt = altitude;
 
         // Correction step (25 Hz)
 #if !SIM_MODE        
@@ -819,40 +866,71 @@ int main(void)
       // exists because every path to DESCENT runs through launch, burnout,
       // and apogee detection -- and any one of them failing leaves the
       // vehicle ballistic with no chute. A late deployment beats none.
+      //
+      // Deployment starts at apogee, or at the backup timer if apogee was
+      // never detected -- whichever comes first. PYRO1 fires immediately;
+      // PYRO2 fires 1 s later as a redundant charge. Each fires once.
+      //
+      // Altitude gate: neither charge may fire until the barometer has seen
+      // at least PYRO_MIN_ALT_M of climb since BOOST. A bump on the pad can
+      // fake a launch through the accelerometer, but it can't fake 10 m of
+      // pressure change -- so a false launch can never fire a charge on the
+      // ground or in your hands.
       if (flight_state == FLIGHT_BOOST || boost_passes > 0) boost_passes++;
 
-      int fire_apogee = (flight_state == FLIGHT_DESCENT);
-      int fire_backup = (boost_passes > 0 && boost_passes >= EJECT_BACKUP_PASSES);
+      int climbed     = (max_alt >= PYRO_MIN_ALT_M);
+      int fire_apogee = (flight_state == FLIGHT_DESCENT) && climbed;
+      int fire_backup = (boost_passes >= EJECT_BACKUP_PASSES) && climbed;
+      if (pyro1_state != PYRO_IDLE) since_pyro1++;
 
-      switch (eject_state) {
-        case EJECT_IDLE:
+      // PYRO1 (primary)
+      switch (pyro1_state) {
+        case PYRO_IDLE:
           if (fire_apogee || fire_backup) {
-            eject_by_backup = (!fire_apogee && fire_backup) ? 1 : 0;
-            __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_3, EJECT_KNOCK_US);
-            eject_state = EJECT_KNOCK;
-            eject_timer = 0;
-            printf("*** EJECT (%s) ***\r\n",
-                   eject_by_backup ? "backup timer" : "apogee");
+            deploy_by_backup = !fire_apogee;
+            pyro1_state = PYRO_FIRING;
+            pyro1_timer = 0;
+            printf("*** EJECT PYRO1 (%s)  max_alt=%.1f m ***\r\n",
+                   deploy_by_backup ? "backup timer" : "apogee", max_alt);
           }
           break;
-
-        case EJECT_KNOCK:
-          if (++eject_timer >= EJECT_DWELL_PASSES) {
-            __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_3, EJECT_ARMED_US);
-            eject_state = EJECT_RETURN;
-            eject_timer = 0;
-          }
+        case PYRO_FIRING:
+          if (++pyro1_timer >= PYRO_FIRE_PASSES) pyro1_state = PYRO_DONE;
           break;
-
-        case EJECT_RETURN:
-          if (++eject_timer >= EJECT_DWELL_PASSES) {
-            eject_state = EJECT_DONE;
-          }
-          break;
-
-        case EJECT_DONE:
+        case PYRO_DONE:
           break;
       }
+
+      // PYRO2 (backup)
+      switch (pyro2_state) {
+        case PYRO_IDLE:
+          if (since_pyro1 >= PYRO2_DELAY_PASSES) {
+            pyro2_state = PYRO_FIRING;
+            pyro2_timer = 0;
+            printf("*** EJECT PYRO2 (redundant, +1 s) ***\r\n");
+          }
+          break;
+        case PYRO_FIRING:
+          if (++pyro2_timer >= PYRO_FIRE_PASSES) pyro2_state = PYRO_DONE;
+          break;
+        case PYRO_DONE:
+          break;
+      }
+
+      // The ONLY place the FIRE pins are written in the main loop. Every tick
+      // the pins are set from the state: high only while FIRING, low otherwise.
+      HAL_GPIO_WritePin(PYRO1_FIRE_GPIO_Port, PYRO1_FIRE_Pin,
+                        pyro1_state == PYRO_FIRING ? GPIO_PIN_SET : GPIO_PIN_RESET);
+      HAL_GPIO_WritePin(PYRO2_FIRE_GPIO_Port, PYRO2_FIRE_Pin,
+                        pyro2_state == PYRO_FIRING ? GPIO_PIN_SET : GPIO_PIN_RESET);
+
+      // Continuity sense (10 Hz) + pyro status LED (every tick)
+      if (pass_count % PYRO_SENSE_PASSES == 0) {
+        cont1 = Pyro_ReadSense(ADC_CHANNEL_1) > PYRO_CONT_THRESH;
+        cont2 = Pyro_ReadSense(ADC_CHANNEL_9) > PYRO_CONT_THRESH;
+      }
+      StatusLED_Update(pass_count, cont1, cont2,
+                       pyro1_state != PYRO_IDLE || pyro2_state != PYRO_IDLE);
 
       // Logging starts when the vehicle arms, stops 10 s after apogee.
       if (flight_state == FLIGHT_PAD && !log_active && log_stop_count == 0) {
@@ -940,9 +1018,9 @@ int main(void)
       if (pulse_y == SERVO_MY_MIN || pulse_y == SERVO_MY_MAX) flags |= LOG_FLAG_PULSE_Y;
       if (pulse_z == SERVO_MX_MIN || pulse_z == SERVO_MX_MAX) flags |= LOG_FLAG_PULSE_Z;
       if (trust == 0.0f) flags |= LOG_FLAG_NO_TRUST;
-      if (eject_state == EJECT_KNOCK || eject_state == EJECT_RETURN)
+      if (pyro1_state == PYRO_FIRING || pyro2_state == PYRO_FIRING)
         flags |= LOG_FLAG_EJECT;
-      if (eject_by_backup) flags |= LOG_FLAG_EJECT_BAK;
+      if (deploy_by_backup) flags |= LOG_FLAG_EJECT_BAK;
 
       if (tick_ready) {
         overrun_count++;
@@ -952,9 +1030,9 @@ int main(void)
       static const char *state_names[] = {"DISARM", "PAD", "BOOST", "COAST", "DESCENT"};
       
       if (pass_count % 10 == 0) {    // 200 Hz / 10 = ~20 lines per second
-              printf("%-7s tilt:%6.2f eY:%6.3f eZ:%6.3f | cy:%6.2f cz:%6.2f | py:%4u pz:%4u | f:%02X\r\n",
+              printf("%-7s tilt:%6.2f eY:%6.3f eZ:%6.3f | cy:%6.2f cz:%6.2f | py:%4u pz:%4u | f:%02X | c:%u%u\r\n",
                state_names[flight_state], tilt, err_y, err_z, cmd_y, cmd_z,
-               pulse_y, pulse_z, flags);     
+               pulse_y, pulse_z, flags, cont1, cont2);
       }
       
       if (log_active && log_addr + 256 <= FLASH_SIZE) {
@@ -1605,6 +1683,61 @@ static uint16_t gimbal_to_pulse(float cmd_deg, float sign, uint16_t trim, float 
   return (uint16_t)(pulse + 0.5f); // round rather than truncate
 }
 
+// --- Pyro Functions ---
+
+// Read one pyro sense channel. ADC_CHANNEL_1 = PA1 = PYRO1, ADC_CHANNEL_9 = PB1 = PYRO2.
+// Returns raw 12-bit counts (0-4095 = 0-3.3 V), or 0 if the conversion fails
+// (0 reads as OPEN, the safe-to-report answer).
+static uint16_t Pyro_ReadSense(uint32_t channel)
+{
+  ADC_ChannelConfTypeDef cfg = {0};
+  cfg.Channel = channel;
+  cfg.Rank = 1;
+  cfg.SamplingTime = ADC_SAMPLETIME_84CYCLES;  // divider is ~2.5k source impedance
+  if (HAL_ADC_ConfigChannel(&hadc1, &cfg) != HAL_OK) return 0;
+
+  HAL_ADC_Start(&hadc1);
+  uint16_t v = 0;
+  if (HAL_ADC_PollForConversion(&hadc1, 1) == HAL_OK) {
+    v = (uint16_t)HAL_ADC_GetValue(&hadc1);
+  }
+  HAL_ADC_Stop(&hadc1);
+  return v;
+}
+
+// Force both FIRE pins low. Direct register write (BSRR upper half = reset),
+// so it works even from a fault handler where HAL state can't be trusted.
+static void Pyro_AllOff(void)
+{
+  GPIOB->BSRR = ((uint32_t)(PYRO1_FIRE_Pin | PYRO2_FIRE_Pin)) << 16;
+}
+
+// Pyro status LED on PB14. Called every 5 ms tick.
+//   fast blink (5 Hz)        -> a charge has fired
+//   solid on                 -> both igniters have continuity (ready)
+//   1 blink every 2 s        -> only PYRO1 has continuity
+//   2 blinks every 2 s       -> only PYRO2 has continuity
+//   off                      -> neither (normal until pyro battery + ARM are in)
+static void StatusLED_Update(uint32_t pass, uint8_t cont1, uint8_t cont2, uint8_t any_fired)
+{
+  uint8_t on;
+  uint32_t t = pass % 400;            // 400 passes = 2 s pattern frame
+
+  if (any_fired) {
+    on = (pass % 40) < 20;            // 100 ms on / 100 ms off
+  } else if (cont1 && cont2) {
+    on = 1;
+  } else if (cont1) {
+    on = (t < 20);                    // one 100 ms blink
+  } else if (cont2) {
+    on = (t < 20) || (t >= 60 && t < 80);   // two 100 ms blinks
+  } else {
+    on = 0;
+  }
+
+  HAL_GPIO_WritePin(STATUS_LED_GPIO_Port, STATUS_LED_Pin, on ? GPIO_PIN_SET : GPIO_PIN_RESET);
+}
+
 // Flash Chip Functions
 
 // Read the 3-byte JEDEC ID: manufacturer, memory type, capacity
@@ -1825,11 +1958,14 @@ void Error_Handler(void)
 {
   /* USER CODE BEGIN Error_Handler_Debug */
   /* User can add his own implementation to report the HAL error return state */
+  // Pyro gates low FIRST -- a FIRE pin left high would hold current through
+  // the igniter forever.
+  Pyro_AllOff();
+
   // Safe the gimbal before halting. PWM is generated by the timer hardware, so the
   // servos would otherwise hold their last commanded deflection forever
   __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, SERVO_MY_TRIM);   // y axis servo
   __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_2, SERVO_MX_TRIM);   // x axis servo
-  __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_3, EJECT_ARMED_US);  // safe servo to armed position
 
   __disable_irq();
   while (1)

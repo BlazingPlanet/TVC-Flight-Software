@@ -156,7 +156,14 @@ typedef enum {
 #define SLEW_TEST 0   // 1 = bench slew measurement, never fly with this set
 #define DRIFT_TEST 0  // 1 = disable accel correction to measure gyro drift
 #define SIM_MODE 0   // 1 = synthetic flight profile, 0 = real sensors
+#define SIM_NO_CLIMB 0  // SIM_MODE only: 1 = hold simulated altitude at 0 m (false-launch test)
 #define PYRO_BENCH_TEST 0 // 1 = fire PYRO1, then PYRO2 1 s later, on the bench (stand-ins or bare igniters ONLY), 0 = normal flight
+
+// SIM_MODE flight profile: net vertical accel (gravity removed), seconds after PAD
+#define SIM_BURN_START_S   2.0f
+#define SIM_BURN_END_S     3.5f
+#define SIM_BOOST_ACCEL   20.0f   // m/s^2 during the burn
+#define SIM_COAST_ACCEL  -10.0f   // m/s^2 after burnout
 
 // Pyro bench test timing
 #define PYRO_BENCH_COUNTDOWN_MS  10000  // hands-clear countdown before PYRO1
@@ -204,6 +211,11 @@ BMP280_Calib calib; // Structure to hold calibration data
 int32_t t_fine; // Variable to hold the fine temperature value for compensation
 
 float p0; // Pressure at ground
+
+#if SIM_MODE
+float sim_alt = 0.0f;  // simulated altitude above the pad (m), replaces the baro in SIM_MODE
+#endif
+
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -603,6 +615,10 @@ int main(void)
         float press = BMP280CompensatePress(rp);
         altitude = pressure_to_altitude(press, p0);
 
+        #if SIM_MODE
+                altitude = SIM_NO_CLIMB ? 0.0f : sim_alt;   // simulated flight replaces the real baro
+        #endif
+        
         // Track the highest raw baro altitude since launch, for the pyro
         // altitude gate. Uses the raw baro (not the Kalman estimate) so it
         // stays independent of the accelerometer that detects launch.
@@ -744,10 +760,15 @@ int main(void)
 // SIM MODE LIN Z
 #if SIM_MODE
       static float sim_t = 0.0f;
+      static float sim_vel = 0.0f;
       if (flight_state >= FLIGHT_PAD) {
         sim_t += dt;
       }
       lin_accel_z = sim_lin_accel_z(sim_t);
+      if (flight_state >= FLIGHT_PAD) {
+        sim_vel += lin_accel_z * dt;   // integrate accel -> velocity
+        sim_alt += sim_vel * dt;       // integrate velocity -> altitude
+      }
 #endif
 
       // Vertical channel, predict step (200 Hz) (OLD COMPLIMENTARY FILER)
@@ -1938,12 +1959,12 @@ uint32_t Flash_FindWriteAddr(void)
 #if SIM_MODE
 float sim_lin_accel_z(float t)
 {
-  if (t < 2.0f) {
+  if (t < SIM_BURN_START_S) {
     return 0.0f;
-  } else if (t < 5.45f) {
-    return 20.0f;
+  } else if (t < SIM_BURN_END_S) {
+    return SIM_BOOST_ACCEL;
   } else {
-    return -10.0f;
+    return SIM_COAST_ACCEL;
   }
 }
 #endif

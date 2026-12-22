@@ -18,7 +18,7 @@ boost, deployed under parachute at apogee, and was recovered. See
 |---|---|
 | STM32F411CEU6 "Black Pill" | Flight computer, 100 MHz |
 | ISM330DHCX | 6-axis IMU (accel + gyro), SPI |
-| BMP280 | Barometer, SPI |
+| BME280 | Barometer, SPI |
 | W25Q128 | 16 MB SPI flash, flight log |
 | 2× SG90 | TVC gimbal servos |
 | 1× SG90 | Recovery latch release |
@@ -54,8 +54,8 @@ debounced 100 ms. Arming requires 20 s of stillness and near-vertical attitude,
 then both servos wiggle in sequence so the vehicle can signal "armed" with no
 serial connection attached.
 
-**Recovery.** A servo knocks a spring-loaded latch. Primary trigger is apogee
-detection; a backup timer fires 7.5 s after launch detection regardless of
+**Recovery.** A pyro charge fires to blow off nose cone. Primary trigger is apogee
+detection; a backup timer fires 6.5 s after launch detection regardless of
 state, because every path to apogee runs through launch and burnout detection
 and any one of them failing leaves the vehicle ballistic.
 
@@ -112,15 +112,11 @@ Full instructions in
 
 ## Status
 
-On the second flight, the vehicle lifted off from the newly upgraded pad, but began a
-very steep pitch over to ~90 degrees before recovering back to straight, and then back to
-a large pitchover. the vehicle incorrectly entered COAST phase a second early because the rocket
-was flying near horizontal, triggering the accel and velocity thresholds for the COAST phase to
-begin. The parachute deployed, but due to low altitude, did not have time to unfurl and stop the 
-vehicle. Significant damage to the upper airframe and will need rebuilding.
-
-Since there was no rail to blame for the pitch over after ignition, the leading theory is now
-vibration. See the flight 2 analysis for more details.
+Four flights have flown so far, all on the V1 flight computer (perma proto board). All
+flights have encountered vibration issues and corruption of the IMU. A custom PCB was designed
+and fabricated to address this issue. Recovery was switched to a pyrotechnic ejection charge
+instead of the servo actuated, spring-loaded system to improve reliability. Currently building V2
+vehicle and ejection charges ahead of flight 5.
 
 ---
 
